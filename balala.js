@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Auto Chat
 // @namespace    http://tampermonkey.net/
-// @version      10.4
+// @version      10.7
 // @author       Skinny
 // @match        https://www.youtube.com/live_chat*
 // @grant        none
@@ -15,36 +15,45 @@
     const load = (k, d) => { try { const v = localStorage.getItem(P + k); return v !== null ? JSON.parse(v) : d; } catch { return d; } };
     const S = {
         interval: Math.max(500, load("interval", 3000)),
+        intervalRandom: load("intervalRandom", false),
+        intervalMin: Math.max(500, load("intervalMin", 2600)),
+        intervalMax: Math.max(500, load("intervalMax", 2700)),
         active: load("active", false),
         minimized: load("minimized", false),
-        commands: load("commands", ["cooking"]),
+        commands: load("commands", ["behindthescenes"]),
         cmdCount: load("cmdCount", 1),
         currentIdx: load("currentIdx", 0),
         message: load("message", "lalallala"),
-        appendNumber: load("appendNumber", false),
+        appendNumber: load("appendNumber", true),
         superMode: load("superMode", false),
         superBurst: load("superBurst", 10),
         superCooldown: load("superCooldown", 20),
         lastMessage: load("lastMessage", ""),
         totalSent: load("totalSent", 0),
+        sentHistory: load("sentHistory", []),
         autoStop: load("autoStop", false),
-        autoStopHours: load("autoStopHours", 5), // Always in hours now
-        // Burst (manual): sends "!cmd [message]" N times cycling through all commands, no number
+        autoStopHours: load("autoStopHours", 5),
         burstMessage: load("burstMessage", "boost to blue flame"),
-        burstCommands: load("burstCommands", "cooking\nthestatisticstube\nstatistics\nvideo\nvlog\nlivestream\nbehindthescenes\ntutorial\nchallenge\nshort\nstream\npodcast\nmerch\nunboxing\nqna\nama\nreact\nannouncement\nshorts_marathon\ngaming\nreactionshorts\ndocumentary\nexposed\ntierlist\nftlive\nhappybirthdayutt"),
+        burstCommands: load("burstCommands", "behindthescenes\ncooking\nthestatisticstube\nstatistics\nvideo\nvlog\nlivestream\ntutorial\nchallenge\nshort\nstream\npodcast\nmerch\nunboxing\nqna\nama\nreact\nannouncement\nshorts_marathon\ngaming\nreactionshorts\ndocumentary\nexposed\ntierlist\nftlive\nhappybirthdayutt"),
         burstCount: load("burstCount", 20),
         burstDelay: load("burstDelay", 250),
-        // Keybinds (event.code)
+        burstDelayRandom: load("burstDelayRandom", false),
+        burstDelayMin: load("burstDelayMin", 2600),
+        burstDelayMax: load("burstDelayMax", 2700),
+        burstAppendNumber: load("burstAppendNumber", true),
+        burstStartNumber: load("burstStartNumber", 1),
         keyStart: load("keyStart", "Digit1"),
         keyStop: load("keyStop", "Digit2"),
-        prefill: load("prefill", true), // keeps the next message typed in the chat box
-        randomCmds: load("randomCmds", false), // random command order instead of sequential
-        sections: load("sections", {}) // which collapsible sections are open
+        prefill: load("prefill", true),
+        randomCmds: load("randomCmds", false),
+        floatingStartStop: load("floatingStartStop", false),
+        sections: load("sections", {})
     };
     const persist = () => { try { for (const k in S) localStorage.setItem(P + k, JSON.stringify(S[k])); } catch {} };
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     let ui = null, settingsOpen = false, cloudOpen = false, isDragging = false, loopToken = 0;
     let burstRunning = false, burstCancel = false, burstInfo = "", capturing = false;
+    let floatBtn = null;
 
     const NS = "http://www.w3.org/2000/svg";
     const h = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
@@ -159,11 +168,20 @@
         #fysc .cloud-btn.export:hover { filter:brightness(1.15); }
         #fysc .cloud-btn.import { background:rgba(255,255,255,.15); color:#fff; border:1px solid rgba(255,255,255,.1); }
         #fysc .cloud-btn.import:hover { background:rgba(255,255,255,.25); }
+
+        #fysc-float { position:fixed !important; bottom:20px; left:20px; z-index:2147483647; display:none;
+            padding:8px 14px; border-radius:12px; border:1px solid rgba(255,255,255,.2); color:#fff; font:bold 12px monospace;
+            cursor:pointer; box-shadow:0 6px 20px rgba(0,0,0,.45); -webkit-backdrop-filter:blur(10px); backdrop-filter:blur(10px);
+            transition:all .2s ease; user-select:none; }
+        #fysc-float.on { display:flex; align-items:center; gap:6px; }
+        #fysc-float.start { background:rgba(39,174,96,.9); }
+        #fysc-float.stop { background:rgba(231,76,60,.9); }
+        #fysc-float:hover { filter:brightness(1.15); }
     `;
 
-    function drag(hd) {
+    function drag(hd, el = ui) {
         let st = null, nx = 0, ny = 0, raf = 0;
-        const set = (p, v) => ui.style.setProperty(p, v, "important");
+        const set = (p, v) => el.style.setProperty(p, v, "important");
         const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
         const apply = () => { raf = 0; set("left", nx + "px"); set("top", ny + "px"); };
         const end = () => {
@@ -174,7 +192,7 @@
         };
         hd.onpointerdown = e => {
             if (e.button || e.target.closest("button")) return;
-            const r = ui.getBoundingClientRect();
+            const r = el.getBoundingClientRect();
             st = { x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height };
             nx = r.left; ny = r.top; isDragging = true;
             set("left", nx + "px"); set("top", ny + "px"); set("right", "auto"); set("bottom", "auto");
@@ -195,11 +213,10 @@
     const act = (cls, text, onclick, iconName) => h("button", { type: "button", className: "act " + cls, onclick }, iconName ? icon(iconName) : "", text);
     const ib = (name, title, onclick, on, extra = "") => h("button", { type: "button", className: ("ib " + extra + (on ? " on" : "")).trim(), title, onclick }, icon(name));
 
-    // Re-render only when the main view is visible and nothing is being edited
     const softRender = () => {
         if (!ui || isDragging || capturing || S.minimized || settingsOpen || cloudOpen) return;
         const a = document.activeElement;
-        if (a && ui.contains(a) && a.matches("input, textarea")) return; // don't wipe what is being typed
+        if (a && ui.contains(a) && a.matches("input, textarea")) return;
         render();
     };
 
@@ -211,7 +228,7 @@
                 ib("cloud", "Export/Import", () => go(cloudOpen ? -1 : 1, () => { cloudOpen = !cloudOpen; settingsOpen = false; S.minimized = false; persist(); }), cloudOpen),
                 ib("settings", "Settings", () => go(settingsOpen ? -1 : 1, () => { settingsOpen = !settingsOpen; cloudOpen = false; S.minimized = false; persist(); }), settingsOpen, "gear"),
                 ib("minus", "Minimize", () => go(0, () => { S.minimized = !S.minimized; settingsOpen = false; cloudOpen = false; persist(); })),
-                ib("x", "Close", () => { S.active = false; burstCancel = true; persist(); ui.remove(); ui = null; })
+                ib("x", "Close", () => { S.active = false; burstCancel = true; persist(); ui.remove(); ui = null; if (floatBtn) floatBtn.remove(); floatBtn = null; })
             )
         );
         ui.replaceChildren(header);
@@ -223,6 +240,15 @@
             else if (settingsOpen) ui.append(settingsView());
             else ui.append(mainView());
         }
+        updateFloatBtn();
+    }
+
+    function updateFloatBtn() {
+        if (!floatBtn) return;
+        floatBtn.classList.toggle("on", S.floatingStartStop);
+        floatBtn.classList.toggle("start", !S.active);
+        floatBtn.classList.toggle("stop", S.active);
+        floatBtn.textContent = S.active ? "■ Stop" : "▶ Start";
     }
 
     const ckbox = checked => {
@@ -260,7 +286,7 @@
 
     const cmdListNow = () => {
         const l = S.commands.slice(0, S.cmdCount).filter(Boolean);
-        return l.length ? l : ["cooking"];
+        return l.length ? l : ["behindthescenes"];
     };
 
     const keyName = c => (c || "").replace(/^(Digit|Key)/, "") || "-";
@@ -275,7 +301,6 @@
         setTimeout(() => { ui.style.height = ui.style.transition = ui.style.overflow = ""; }, 240);
     };
 
-    // Collapsible section (open/closed state is remembered)
     const section = (key, title, ...kids) => {
         const open = !!S.sections[key];
         const body = h("div", { className: "fold-body", style: open ? "" : "display:none" }, ...kids);
@@ -292,7 +317,6 @@
         return h("div", { className: "fold" }, btn, body);
     };
 
-    // Keybind capture button: click, press a key. Esc cancels. Applies immediately.
     const keyBtn = which => {
         const other = which === "keyStart" ? "keyStop" : "keyStart";
         const b = h("button", { type: "button", className: "mini", style: "min-width:44px;justify-content:center" }, keyName(S[which]));
@@ -318,22 +342,52 @@
         return b;
     };
 
-    // Start/stop helper (used by button and keybinds)
     function setActive(v) {
         if (S.active === v) return;
         S.active = v;
         startTime = v ? Date.now() : null;
         persist();
         softRender();
+        updateFloatBtn();
     }
 
+    const getIntervalDelay = () => {
+        if (!S.intervalRandom) return S.interval;
+        const lo = Math.min(S.intervalMin, S.intervalMax);
+        const hi = Math.max(S.intervalMin, S.intervalMax);
+        return Math.round(lo + Math.random() * (hi - lo));
+    };
+
+    const getBurstDelay = () => {
+        if (!S.burstDelayRandom) return S.burstDelay;
+        const lo = Math.min(S.burstDelayMin, S.burstDelayMax);
+        const hi = Math.max(S.burstDelayMin, S.burstDelayMax);
+        return Math.round(lo + Math.random() * (hi - lo));
+    };
+
     function mainView() {
-        const interval = h("input", { className: "num", type: "number", min: 0.5, step: 0.1, value: S.interval / 1000, disabled: S.superMode, title: S.superMode ? "Not used in Asuper Mode" : "" });
+        const interval = h("input", { className: "num", type: "number", min: 0.5, step: 0.1, value: S.interval / 1000, disabled: S.superMode || S.intervalRandom, title: S.superMode ? "Not used in Asuper Mode" : (S.intervalRandom ? "Randomized" : "") });
         interval.onchange = () => {
             const v = Number(String(interval.value).replace(",", "."));
             if (Number.isFinite(v) && v >= 0.5) { S.interval = Math.round(v * 1000); persist(); }
             interval.value = S.interval / 1000;
         };
+
+        const iRandomEl = ckbox(S.intervalRandom);
+        iRandomEl[1].onchange = () => { S.intervalRandom = iRandomEl[1].checked; persist(); render(); };
+        const iMin = h("input", { className: "num wide", type: "number", min: 0.5, step: 0.1, value: S.intervalMin / 1000 });
+        iMin.onchange = () => {
+            const v = Number(String(iMin.value).replace(",", "."));
+            if (Number.isFinite(v) && v >= 0.5) { S.intervalMin = Math.round(v * 1000); persist(); }
+            iMin.value = S.intervalMin / 1000;
+        };
+        const iMax = h("input", { className: "num wide", type: "number", min: 0.5, step: 0.1, value: S.intervalMax / 1000 });
+        iMax.onchange = () => {
+            const v = Number(String(iMax.value).replace(",", "."));
+            if (Number.isFinite(v) && v >= 0.5) { S.intervalMax = Math.round(v * 1000); persist(); }
+            iMax.value = S.intervalMax / 1000;
+        };
+
         const bMsg = h("input", { className: "inp", value: S.burstMessage, placeholder: "optional" });
         bMsg.oninput = () => { S.burstMessage = bMsg.value; persist(); };
         const bCmds = h("textarea", { className: "inp", value: S.burstCommands, placeholder: "empty = use autochat commands", rows: 3, spellcheck: false });
@@ -344,12 +398,41 @@
             if (Number.isFinite(v) && v >= 1) { S.burstCount = v; persist(); }
             bQty.value = S.burstCount;
         };
-        const bDly = h("input", { className: "num wide", type: "number", min: 0, step: 50, value: S.burstDelay });
+        const bDly = h("input", { className: "num wide", type: "number", min: 0, step: 50, value: S.burstDelay, disabled: S.burstDelayRandom });
         bDly.onchange = () => {
             const v = Math.floor(Number(bDly.value));
             if (Number.isFinite(v) && v >= 0) { S.burstDelay = v; persist(); }
             bDly.value = S.burstDelay;
         };
+
+        const bDRandEl = ckbox(S.burstDelayRandom);
+        bDRandEl[1].onchange = () => { S.burstDelayRandom = bDRandEl[1].checked; persist(); render(); };
+        const bDMin = h("input", { className: "num wide", type: "number", min: 0, step: 50, value: S.burstDelayMin });
+        bDMin.onchange = () => {
+            const v = Math.floor(Number(bDMin.value));
+            if (Number.isFinite(v) && v >= 0) { S.burstDelayMin = v; persist(); }
+            bDMin.value = S.burstDelayMin;
+        };
+        const bDMax = h("input", { className: "num wide", type: "number", min: 0, step: 50, value: S.burstDelayMax });
+        bDMax.onchange = () => {
+            const v = Math.floor(Number(bDMax.value));
+            if (Number.isFinite(v) && v >= 0) { S.burstDelayMax = v; persist(); }
+            bDMax.value = S.burstDelayMax;
+        };
+
+        const bAppend = h("input", { type: "checkbox", className: "ck", checked: S.burstAppendNumber });
+        const bAppendWrap = h("span", { className: "ck-wrap" }, bAppend,
+            s("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": 3.5, "stroke-linecap": "round", "stroke-linejoin": "round" },
+                s("path", { d: "M20 6 9 17l-5-5" })));
+        bAppend.onchange = () => { S.burstAppendNumber = bAppend.checked; persist(); };
+
+        const bStart = h("input", { className: "num wide", type: "number", min: 0, step: 1, value: S.burstStartNumber });
+        bStart.onchange = () => {
+            const v = Math.floor(Number(bStart.value));
+            if (Number.isFinite(v) && v >= 0) { S.burstStartNumber = v; persist(); }
+            bStart.value = S.burstStartNumber;
+        };
+
         return h("div", { className: "vw" },
             row("Status:", h("span", { className: "vl", style: `color:${S.active ? "#27ae60" : "#e74c3c"}` }, S.active ? "on" : "off")),
             row("Interval:", h("span", {}, interval, " s")),
@@ -359,13 +442,17 @@
             h("div", { className: "dv lbl" }, "Stats"),
             h("div", { className: "ell" }, "Current: " + cmdListNow().join(", ")),
             h("div", { className: "ell", title: S.lastMessage }, "Last: " + (S.lastMessage || "-")),
-            row("Total sent:", h("span", { style: "color:lime" }, String(S.totalSent))),
+            row("Sent last hour:", h("span", { style: "color:lime" }, String(sentLastHour()))),
             lastError && (S.active || burstRunning) ? h("div", { className: "ell", style: "color:#ff6b5e", title: lastError }, "⚠ " + lastError) : "",
             section("burst", "Burst",
                 h("div", { className: "field" }, h("label", {}, "Commands (optional, one per line)"), bCmds),
                 h("div", { className: "field" }, h("label", {}, "Message (optional, sent after each !command)"), bMsg),
                 row2("Amount:", bQty),
-                h("div", { style: "margin-top:4px" }, row2("Delay:", h("span", {}, bDly, " ms")))
+                h("div", { style: "margin-top:4px" }, row2("Delay:", h("span", {}, bDly, " ms"))),
+                h("label", { className: "ck-row", style: "margin-top:6px" }, h("div", {}, "Random delay", h("small", {}, "Pick random between min and max")), bDRandEl[0]),
+                S.burstDelayRandom ? h("div", { style: "margin-top:4px" }, row2("Min:", bDMin), row2("Max:", bDMax)) : "",
+                h("label", { className: "ck-row", style: "margin-top:6px" }, h("div", {}, "Append number", h("small", {}, "Increment number at the end")), bAppendWrap),
+                h("div", { style: "margin-top:4px" }, row2("Start number:", bStart))
             ),
             section("keys", "Keybinds",
                 row2("Start:", keyBtn("keyStart")),
@@ -394,21 +481,30 @@
                     S.commands = decoded.commands;
                     S.cmdCount = decoded.cmdCount || 1;
                     S.message = typeof decoded.message === "string" ? decoded.message : "";
-                    S.appendNumber = decoded.appendNumber || false;
+                    S.appendNumber = decoded.appendNumber !== false;
                     S.superMode = decoded.superMode || false;
                     S.superBurst = decoded.superBurst || 10;
                     S.superCooldown = decoded.superCooldown || 20;
                     S.interval = Math.max(500, decoded.interval || 3000);
+                    S.intervalRandom = decoded.intervalRandom === true;
+                    S.intervalMin = Math.max(500, decoded.intervalMin || 2600);
+                    S.intervalMax = Math.max(500, decoded.intervalMax || 2700);
                     S.autoStop = decoded.autoStop || false;
                     S.autoStopHours = decoded.autoStopHours || 5;
                     S.burstMessage = typeof decoded.burstMessage === "string" ? decoded.burstMessage : "boost to blue flame";
                     S.burstCommands = typeof decoded.burstCommands === "string" ? decoded.burstCommands : S.burstCommands;
                     S.burstCount = decoded.burstCount || 20;
                     S.burstDelay = Number.isFinite(decoded.burstDelay) ? decoded.burstDelay : 250;
+                    S.burstDelayRandom = decoded.burstDelayRandom === true;
+                    S.burstDelayMin = Number.isFinite(decoded.burstDelayMin) ? decoded.burstDelayMin : 2600;
+                    S.burstDelayMax = Number.isFinite(decoded.burstDelayMax) ? decoded.burstDelayMax : 2700;
+                    S.burstAppendNumber = decoded.burstAppendNumber !== false;
+                    S.burstStartNumber = Number.isFinite(decoded.burstStartNumber) ? decoded.burstStartNumber : 1;
                     S.keyStart = decoded.keyStart || "Digit1";
                     S.keyStop = decoded.keyStop || "Digit2";
                     S.prefill = decoded.prefill !== false;
                     S.randomCmds = decoded.randomCmds === true;
+                    S.floatingStartStop = decoded.floatingStartStop === true;
                     S.currentIdx = 0;
                     persist();
                     alert("✅ Config loaded successfully!");
@@ -431,16 +527,25 @@
                 superBurst: S.superBurst,
                 superCooldown: S.superCooldown,
                 interval: S.interval,
+                intervalRandom: S.intervalRandom,
+                intervalMin: S.intervalMin,
+                intervalMax: S.intervalMax,
                 autoStop: S.autoStop,
                 autoStopHours: S.autoStopHours,
                 burstMessage: S.burstMessage,
                 burstCommands: S.burstCommands,
                 burstCount: S.burstCount,
                 burstDelay: S.burstDelay,
+                burstDelayRandom: S.burstDelayRandom,
+                burstDelayMin: S.burstDelayMin,
+                burstDelayMax: S.burstDelayMax,
+                burstAppendNumber: S.burstAppendNumber,
+                burstStartNumber: S.burstStartNumber,
                 keyStart: S.keyStart,
                 keyStop: S.keyStop,
                 prefill: S.prefill,
-                randomCmds: S.randomCmds
+                randomCmds: S.randomCmds,
+                floatingStartStop: S.floatingStartStop
             };
             const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(config, null, 2));
             const a = document.createElement("a");
@@ -478,6 +583,7 @@
         let autoStopOn = S.autoStop;
         let prefillOn = S.prefill;
         let randomOn = S.randomCmds;
+        let floatOn = S.floatingStartStop;
 
         const animateHeight = (h0, h1) => {
             if (h0 === h1) return;
@@ -492,7 +598,7 @@
         const cmdListEl = h("div", { className: "cmd-list" });
         const buildCmdList = () => {
             cmdListEl.replaceChildren(...Array.from({ length: cnt }, (_, i) => {
-                const inp = h("input", { className: "inp cmd", "data-i": i, value: cmds[i], placeholder: i ? "command " + (i + 1) : "cooking" });
+                const inp = h("input", { className: "inp cmd", "data-i": i, value: cmds[i], placeholder: i ? "command " + (i + 1) : "behindthescenes" });
                 inp.oninput = () => { cmds[i] = inp.value; refresh(); };
                 return h("div", { className: "field" }, h("label", {}, cnt > 1 ? "Command " + (i + 1) : "Command"), inp);
             }));
@@ -536,7 +642,7 @@
 
         const msg = h("input", { className: "inp", value: S.message, placeholder: "lalallala" });
         const refresh = () => {
-            const c = clean(cmds[0]) || "cooking";
+            const c = clean(cmds[0]) || "behindthescenes";
             preview.textContent = (`!${c} ${msg.value.trim()}${append ? " " + (S.totalSent + 1) : ""}${cnt > 1 ? ` (+${cnt - 1} more)` : ""}`).trim();
         };
         msg.oninput = refresh;
@@ -549,6 +655,9 @@
 
         const [appendEl, appendCk] = ckbox(append);
         appendCk.onchange = () => { append = appendCk.checked; refresh(); };
+
+        const [floatEl, floatCk] = ckbox(floatOn);
+        floatCk.onchange = () => { floatOn = floatCk.checked; };
 
         const [superEl, superCk] = ckbox(superOn);
         const sb = h("input", { className: "num", type: "number", min: 1, max: 50, value: S.superBurst });
@@ -578,7 +687,6 @@
             animateHeight(h0, ui.offsetHeight);
         };
 
-        // Auto Stop Logic (Always in Hours)
         const [autoStopEl, autoStopCk] = ckbox(autoStopOn);
         const stopTimeInput = h("input", { className: "num", type: "number", min: 0.1, step: 0.5, value: S.autoStopHours });
 
@@ -597,7 +705,7 @@
         refresh();
 
         const nextNum = h("span", { id: "fysc-next" }, "Next number: " + (S.totalSent + 1));
-        const resetBtn = h("button", { type: "button", className: "mini", onclick: () => { S.totalSent = 0; persist(); nextNum.textContent = "Next number: 1"; refresh(); } }, icon("reset"), " Reset counter");
+        const resetBtn = h("button", { type: "button", className: "mini", onclick: () => { S.totalSent = 0; S.sentHistory = []; persist(); nextNum.textContent = "Next number: 1"; refresh(); } }, icon("reset"), " Reset counter");
 
         const cleanup = () => document.removeEventListener("pointerdown", onDocPointerDown, true);
         const close = () => { cleanup(); go(-1, () => { settingsOpen = false; }); };
@@ -620,7 +728,8 @@
                 randomCmds: randomOn,
                 superMode: superOn,
                 autoStop: autoStopOn,
-                autoStopHours: Math.max(0.1, Number(stopTimeInput.value) || 5)
+                autoStopHours: Math.max(0.1, Number(stopTimeInput.value) || 5),
+                floatingStartStop: floatOn
             });
             persist();
             close();
@@ -636,6 +745,7 @@
             h("label", { className: "ck-row" }, h("div", {}, "Random commands", h("small", {}, "Random order instead of sequential")), randomEl),
             h("label", { className: "ck-row" }, h("div", {}, "Append number", h("small", {}, "Message + number at the end")), appendEl),
             h("div", { className: "row2 rst" }, nextNum, resetBtn),
+            h("label", { className: "ck-row" }, h("div", {}, "Floating Start/Stop", h("small", {}, "Floating button to control when UI minimized")), floatEl),
             h("label", { className: "ck-row" }, h("div", {}, "Asuper mode", h("small", { id: "fysc-super-desc" }, `${S.superBurst} messages at once, then ${S.superCooldown}s cooldown`)), superEl),
             scfg,
             h("label", { className: "ck-row", style: "margin-top:8px" }, h("div", {}, "Auto Stop", h("small", {}, "Stop sending automatically")), autoStopEl),
@@ -668,7 +778,6 @@
     const fail = reason => { lastError = reason; return false; };
     const waitFor = async (cond, max, step = 2) => { for (let t = 0; t < max; t += step) { if (cond()) return true; await sleep(step); } return cond(); };
 
-    // Auto Stop Timer variables
     let startTime = null;
     const getStopTimeLeft = () => {
         if (!startTime || !S.autoStop) return "-";
@@ -686,7 +795,25 @@
         return `${s}s`;
     };
 
-    // Low-level: types msg in the chat input and sends it. Returns true if sent.
+    const sentLastHour = () => {
+        const cut = Date.now() - 3600000;
+        const arr = Array.isArray(S.sentHistory) ? S.sentHistory : [];
+        const recent = arr.filter(t => t > cut);
+        if (recent.length !== arr.length) {
+            S.sentHistory = recent;
+            persist();
+        }
+        return recent.length;
+    };
+
+    const recordSend = () => {
+        const now = Date.now();
+        const arr = Array.isArray(S.sentHistory) ? S.sentHistory : [];
+        arr.push(now);
+        const cut = now - 3600000;
+        S.sentHistory = arr.filter(t => t > cut);
+    };
+
     async function sendText(msg, fast = false) {
         const input = findInput();
         if (!input) return fail("chat input not found");
@@ -716,10 +843,10 @@
         }
 
         lastError = "";
+        recordSend();
         return true;
     }
 
-    // Next message in the rotation (same text the autochat would send)
     const nextMessage = () => {
         const list = cmdListNow();
         const cmd = list[S.currentIdx % list.length];
@@ -727,7 +854,6 @@
         return S.appendNumber ? `${base} ${S.totalSent + 1}` : base;
     };
 
-    // Random index different from "not" (so the same command doesn't repeat back to back)
     const randIdx = (n, not) => {
         if (n < 2) return 0;
         let r;
@@ -735,7 +861,6 @@
         return r;
     };
 
-    // Registers a sent message: counter, rotation (sequential or random), last message
     const advanceCounter = msg => {
         const list = cmdListNow();
         S.lastMessage = msg;
@@ -745,7 +870,6 @@
         persist();
     };
 
-    // Normal autochat message (rotating commands, optional number)
     async function sendMessage(fast = false) {
         const msg = nextMessage();
         if (!(await sendText(msg, fast))) return false;
@@ -753,7 +877,6 @@
         return true;
     }
 
-    // Types text into the chat box the way YouTube expects (real input event), then gives focus back
     const typeInto = (input, text) => {
         const prev = document.activeElement;
         const had = prev === input || input.contains(prev);
@@ -769,7 +892,6 @@
         }
     };
 
-    // Keeps the next message already typed in the chat box, ready to send
     let prefillMsg = "";
     function syncPrefill(force = false) {
         if (!ui || S.active || burstRunning) return;
@@ -784,17 +906,16 @@
         }
 
         const focused = document.activeElement === input || input.contains(document.activeElement);
-        if (focused && !force) return; // don't touch the box while the user is in it
+        if (focused && !force) return;
 
         const want = nextMessage();
         if (cur === want) { prefillMsg = want; return; }
-        if (cur === "" || cur === prefillMsg) { // never overwrite something the user typed
+        if (cur === "" || cur === prefillMsg) {
             typeInto(input, want);
             prefillMsg = want;
         }
     }
 
-    // Detects a message sent by hand (Enter or send button) and refills the box
     function onManualSend(e) {
         if (!e.isTrusted || !ui || S.active || burstRunning || !S.prefill) return;
         const t = e.target;
@@ -806,7 +927,7 @@
         if (!txt) return;
         const wasPrefill = txt === prefillMsg;
         setTimeout(() => {
-            if (!input.isConnected || input.textContent.trim() === txt) return; // not sent (slow mode, etc.)
+            if (!input.isConnected || input.textContent.trim() === txt) return;
             if (wasPrefill) advanceCounter(txt);
             syncPrefill(true);
             softRender();
@@ -826,15 +947,11 @@
         if (n) n.textContent = t;
     };
 
-    // Custom burst commands (newline / space / comma separated, "!" optional). Empty = autochat commands.
     const burstCmdList = () => {
         const l = (S.burstCommands || "").split(/[\s,]+/).map(c => c.replace(/^!+/, "")).filter(Boolean);
         return l.length ? l : cmdListNow();
     };
 
-    // Burst: "!command [burstMessage]" sent N times, cycling through ALL commands
-    // (cmd1, cmd2, ... cmdN, back to cmd1, ...). Message is optional. No number appended.
-    // Click again to cancel.
     async function runBurst() {
         if (burstRunning) { burstCancel = true; return; }
 
@@ -853,12 +970,13 @@
                 const idx = S.randomCmds ? randIdx(list.length, lastIdx) : (i - 1) % list.length;
                 lastIdx = idx;
                 const cmd = list[idx];
-                const msg = `!${cmd} ${text}`.trim();
+                const num = S.burstAppendNumber ? ` ${S.burstStartNumber + (i - 1)}` : "";
+                const msg = `!${cmd} ${text}${num}`.trim();
                 setBurst(`${i}/${total}`);
                 if (!(await sendText(msg, true))) { burstInfo = `failed at ${i}/${total}`; break; }
                 done++;
                 S.lastMessage = msg;
-                if (i < total) await sleep(S.burstDelay);
+                if (i < total) await sleep(getBurstDelay());
             }
             if (!burstInfo.startsWith("failed")) burstInfo = burstCancel ? `canceled (${done}/${total})` : `done: ${done}x`;
         } catch (e) {
@@ -884,7 +1002,6 @@
                 continue;
             }
 
-            // Check Auto Stop
             if (!startTime) startTime = Date.now();
             if (S.autoStop) {
                 const msLimit = S.autoStopHours * 3600000;
@@ -916,7 +1033,6 @@
             if (S.superMode) {
                 let left = Math.round(S.superCooldown * 1000);
                 while (left > 0 && S.active && S.superMode && !burstRunning && token === loopToken) {
-                    // Check Auto Stop inside cooldown
                     if (S.autoStop && startTime) {
                         const msLimit = S.autoStopHours * 3600000;
                         if (Date.now() - startTime >= msLimit) { S.active = false; startTime = null; persist(); softRender(); break; }
@@ -927,12 +1043,11 @@
                     left -= step;
                 }
             } else {
-                await sleep(S.interval);
+                await sleep(getIntervalDelay());
             }
         }
     }
 
-    // Global keybinds: start / stop (ignored while typing or while capturing a new key)
     function onKey(e) {
         if (capturing || e.repeat || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return;
         if (!ui) return;
@@ -948,6 +1063,12 @@
         document.head.append(h("style", {}, CSS));
         ui = h("div", { id: "fysc" });
         document.body.append(ui);
+
+        floatBtn = h("button", { id: "fysc-float", type: "button" });
+        floatBtn.onclick = () => setActive(!S.active);
+        document.body.append(floatBtn);
+        drag(floatBtn, floatBtn);
+
         window.addEventListener("keydown", onKey, true);
         window.addEventListener("keydown", onManualSend, true);
         window.addEventListener("click", onManualSend, true);
