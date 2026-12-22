@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Auto Chat
 // @namespace    http://tampermonkey.net/
-// @version      10.7
+// @version      10.9
 // @author       Skinny
 // @match        https://www.youtube.com/live_chat*
 // @grant        none
@@ -47,6 +47,7 @@
         prefill: load("prefill", true),
         randomCmds: load("randomCmds", false),
         floatingStartStop: load("floatingStartStop", false),
+        floatPos: load("floatPos", null),
         sections: load("sections", {})
     };
     const persist = () => { try { for (const k in S) localStorage.setItem(P + k, JSON.stringify(S[k])); } catch {} };
@@ -171,12 +172,13 @@
 
         #fysc-float { position:fixed !important; bottom:20px; left:20px; z-index:2147483647; display:none;
             padding:8px 14px; border-radius:12px; border:1px solid rgba(255,255,255,.2); color:#fff; font:bold 12px monospace;
-            cursor:pointer; box-shadow:0 6px 20px rgba(0,0,0,.45); -webkit-backdrop-filter:blur(10px); backdrop-filter:blur(10px);
-            transition:all .2s ease; user-select:none; }
+            cursor:grab; box-shadow:0 6px 20px rgba(0,0,0,.45); -webkit-backdrop-filter:blur(10px); backdrop-filter:blur(10px);
+            transition:filter .2s ease, background .2s ease; user-select:none; -webkit-user-select:none; touch-action:none; }
         #fysc-float.on { display:flex; align-items:center; gap:6px; }
         #fysc-float.start { background:rgba(39,174,96,.9); }
         #fysc-float.stop { background:rgba(231,76,60,.9); }
         #fysc-float:hover { filter:brightness(1.15); }
+        #fysc-float.dragging { cursor:grabbing; transition:none; }
     `;
 
     function drag(hd, el = ui) {
@@ -206,6 +208,43 @@
             if (!raf) raf = requestAnimationFrame(apply);
         };
         hd.onpointerup = hd.onpointercancel = hd.onlostpointercapture = end;
+    }
+
+    function makeFloatDraggable(btn) {
+        let st = null, nx = 0, ny = 0, raf = 0, moved = false;
+        const set = (p, v) => btn.style.setProperty(p, v, "important");
+        const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+        const apply = () => { raf = 0; set("left", nx + "px"); set("top", ny + "px"); };
+        const savePos = () => { S.floatPos = { left: nx, top: ny }; persist(); };
+        const end = e => {
+            if (!st) return;
+            cancelAnimationFrame(raf);
+            apply();
+            btn.classList.remove("dragging");
+            if (moved) savePos();
+            const wasMoved = moved;
+            st = null; moved = false;
+            if (!wasMoved && e && e.type !== "pointercancel") setActive(!S.active);
+        };
+        btn.onpointerdown = e => {
+            if (e.button) return;
+            const r = btn.getBoundingClientRect();
+            st = { x: e.clientX - r.left, y: e.clientY - r.top, w: r.width, h: r.height, sx: e.clientX, sy: e.clientY };
+            nx = r.left; ny = r.top; moved = false;
+            btn.classList.add("dragging");
+            set("left", nx + "px"); set("top", ny + "px"); set("right", "auto"); set("bottom", "auto");
+            btn.setPointerCapture(e.pointerId);
+            e.preventDefault();
+        };
+        btn.onpointermove = e => {
+            if (!st) return;
+            if (!moved && Math.abs(e.clientX - st.sx) + Math.abs(e.clientY - st.sy) < 4) return;
+            moved = true;
+            nx = clamp(e.clientX - st.x, 0, innerWidth - st.w);
+            ny = clamp(e.clientY - st.y, 0, innerHeight - st.h);
+            if (!raf) raf = requestAnimationFrame(apply);
+        };
+        btn.onpointerup = btn.onpointercancel = btn.onlostpointercapture = end;
     }
 
     const row = (label, node) => h("div", { className: "row" }, h("span", {}, label), node);
@@ -249,6 +288,12 @@
         floatBtn.classList.toggle("start", !S.active);
         floatBtn.classList.toggle("stop", S.active);
         floatBtn.textContent = S.active ? "■ Stop" : "▶ Start";
+        if (S.floatPos) {
+            floatBtn.style.setProperty("left", S.floatPos.left + "px", "important");
+            floatBtn.style.setProperty("top", S.floatPos.top + "px", "important");
+            floatBtn.style.setProperty("right", "auto", "important");
+            floatBtn.style.setProperty("bottom", "auto", "important");
+        }
     }
 
     const ckbox = checked => {
@@ -436,6 +481,8 @@
         return h("div", { className: "vw" },
             row("Status:", h("span", { className: "vl", style: `color:${S.active ? "#27ae60" : "#e74c3c"}` }, S.active ? "on" : "off")),
             row("Interval:", h("span", {}, interval, " s")),
+            h("label", { className: "ck-row", style: "margin-top:4px" }, h("div", {}, "Random interval", h("small", {}, "Pick random between min and max")), iRandomEl[0]),
+            S.intervalRandom ? h("div", { style: "margin-top:4px" }, row2("Min:", h("span", {}, iMin, " s")), h("div", { style: "margin-top:4px" }, row2("Max:", h("span", {}, iMax, " s")))) : "",
             S.superMode ? row("Asuper:", h("span", { id: "fysc-super", style: "color:#a78bfa" }, superInfo)) : "",
             burstInfo ? row("Burst:", h("span", { id: "fysc-burst", style: "color:#c084fc" }, burstInfo)) : "",
             S.autoStop && S.active ? row("Stopping in:", h("span", { style: "color:#e67e22;font-weight:bold" }, getStopTimeLeft())) : "",
@@ -450,7 +497,7 @@
                 row2("Amount:", bQty),
                 h("div", { style: "margin-top:4px" }, row2("Delay:", h("span", {}, bDly, " ms"))),
                 h("label", { className: "ck-row", style: "margin-top:6px" }, h("div", {}, "Random delay", h("small", {}, "Pick random between min and max")), bDRandEl[0]),
-                S.burstDelayRandom ? h("div", { style: "margin-top:4px" }, row2("Min:", bDMin), row2("Max:", bDMax)) : "",
+                S.burstDelayRandom ? h("div", { style: "margin-top:4px" }, row2("Min:", bDMin), h("div", { style: "margin-top:4px" }, row2("Max:", bDMax))) : "",
                 h("label", { className: "ck-row", style: "margin-top:6px" }, h("div", {}, "Append number", h("small", {}, "Increment number at the end")), bAppendWrap),
                 h("div", { style: "margin-top:4px" }, row2("Start number:", bStart))
             ),
@@ -1065,9 +1112,8 @@
         document.body.append(ui);
 
         floatBtn = h("button", { id: "fysc-float", type: "button" });
-        floatBtn.onclick = () => setActive(!S.active);
+        makeFloatDraggable(floatBtn);
         document.body.append(floatBtn);
-        drag(floatBtn, floatBtn);
 
         window.addEventListener("keydown", onKey, true);
         window.addEventListener("keydown", onManualSend, true);
